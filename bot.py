@@ -102,11 +102,12 @@ STABLE_BASES = {
 LEVERAGED_SUFFIXES = ("UP", "DOWN", "BULL", "BEAR", "3L", "3S", "5L", "5S")
 
 BSTOCK_TICKERS = {
-    "CRWVB", "CRCLB", "NVDAB", "MSTRB", "COINB", "AAPLB", "TSLAB", "MSFTB",
+    "MUB", "CRWVB", "CRCLB", "NVDAB", "MSTRB", "COINB", "AAPLB", "TSLAB", "MSFTB",
     "AMZNB", "GOOGLB", "METAB", "NFLXB", "AMDB", "INTCB", "PLTRB", "HOOD",
     "HOODB", "MARAB", "RIOTB", "CLSKB", "GMEB", "AMCB", "SPYB", "QQQB", "MSTR"
 }
 US_EQUITY_ROOTS = {
+    "MU", "GE", "GM", "HD", "KO", "MA", "MS", "GS", "JPM", "BAC", "WMT", "DIS",
     "CRWV", "CRCL", "NVDA", "MSTR", "COIN", "AAPL", "TSLA", "MSFT", "AMZN",
     "GOOGL", "GOOG", "META", "NFLX", "AMD", "INTC", "PLTR", "HOOD", "MARA",
     "RIOT", "CLSK", "GME", "AMC", "SPY", "QQQ", "IBIT", "FBTC", "BABA", "NIO"
@@ -127,7 +128,8 @@ BLOCKED_CG_KEYWORDS = (
     "gambling", "casino", "betting", "sportsbook", "lottery",
     "adult", "nsfw", "porn", "erotic",
     "cannabis", "marijuana", "alcohol", "beer", "wine",
-    "lending/borrowing", "lending & borrowing", "money market", "decentralized lending", "borrowing protocol"
+    "lending/borrowing", "lending & borrowing", "money market", "decentralized lending", "borrowing protocol",
+    "bstocks", "tokenized stock", "tokenized stocks", "tokenized assets", "tokenized equity"
 )
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
@@ -202,7 +204,7 @@ def default_state():
         "strategy_stats": {},
         "exchange_stats": {"Binance": {"wins": 0, "losses": 0}, "Gate.io": {"wins": 0, "losses": 0}},
         "learning_log": [
-            "ترقية النظام إلى Sniper V22.5: توسيع نطاق حركة الصفقات (تأمين عند +4.2%) + تقليص سقف الخسارة إلى 3.8%."
+            "ترقية النظام إلى Sniper V22.5: فرامل الأمان الصارمة (Fail-Closed) + حظر الأسهم المرمّزة بالكامل + مساحة تنفس للصفقات."
         ],
         "past_decisions": [],
         "active_trades": [],
@@ -475,6 +477,9 @@ def auto_verify_coin_shariah(state, symbol, use_ai_for_unknown=False):
     if not sym:
         return False, "رمز فارغ", {}
 
+    if is_tokenized_stock_base(sym):
+        return False, "سهم أمريكي مرمّز (bStock) مستبعد تلقائياً", {"project_name": sym, "sector_ar": "أسهم مرمّزة"}
+
     if sym in ETHICAL_BLOCKED_BASES or any(sub in sym for sub in ETHICAL_BLOCKED_SUBSTRINGS):
         return False, "العملة مدرجة في قائمة الأنشطة المحظورة شرعاً (قمار/ربا/محتوى محرم)", {"project_name": sym, "sector_ar": "محظور"}
 
@@ -482,14 +487,15 @@ def auto_verify_coin_shariah(state, symbol, use_ai_for_unknown=False):
     now_ts = int(time.time())
     cached = cache.get(sym)
     if isinstance(cached, dict) and (now_ts - int(cached.get("ts", 0))) < 30 * 86400:
-        return bool(cached.get("allowed", True)), str(cached.get("reason_ar", "")), cached
+        return bool(cached.get("allowed", False)), str(cached.get("reason_ar", "")), cached
 
     cg = fetch_coingecko_profile(sym)
     cats_lower = " | ".join(cg["categories"]).lower()
     desc_lower = cg["description"].lower()
+    name_lower = cg["name"].lower()
 
     for kw in BLOCKED_CG_KEYWORDS:
-        if kw in cats_lower or kw in desc_lower:
+        if kw in cats_lower or kw in desc_lower or kw in name_lower:
             info = {
                 "allowed": False,
                 "verdict": "HARAM",
@@ -502,46 +508,38 @@ def auto_verify_coin_shariah(state, symbol, use_ai_for_unknown=False):
             cache[sym] = info
             return False, info["reason_ar"], info
 
-    sector_txt = ", ".join(cg["categories"][:2]) if cg["categories"] else "تقنية / بلوكتشين"
+    sector_txt = ", ".join(cg["categories"][:2]) if cg["categories"] else "غير محدد"
     if not use_ai_for_unknown:
-        info = {
-            "allowed": True,
-            "verdict": "HALAL",
-            "project_name": cg["name"],
-            "sector_ar": sector_txt,
-            "project_summary_ar": f"مشروع {cg['name']} ({sector_txt})",
-            "reason_ar": "اجتازت الفحص المبدئي لبيانات CoinGecko" if cg.get("ok") else "فحص مبدئي مؤقت (بانتظار استجابة CoinGecko)",
-            "ts": now_ts
-        }
-        if cg.get("ok"):
-            cache[sym] = info
-        return True, info["reason_ar"], info
+        # فرامل أمان صارمة: لا نسمح بقبول أي عملة غير مفحوصة مسبقاً بالذكاء الاصطناعي
+        return False, "بانتظار التحقق الكامل بالذكاء الاصطناعي", {"project_name": cg["name"], "sector_ar": sector_txt}
 
     prompt = f"""
-افحص عملة **{sym}** ({cg['name']}) شرعياً:
+افحص عملة **{sym}** ({cg['name']}) شرعياً بدقة:
 - التصنيفات: {json.dumps(cg['categories'], ensure_ascii=False)}
 - الوصف: "{cg['description']}"
-القواعد: HARAM (allowed: false) للقمار/المراهنات، محتوى البالغين، الخمور/المخدرات، أو الإقراض الربوي (Lending/Borrowing). غير ذلك HALAL (allowed: true).
+القواعد الصارمة:
+1. أرجع HARAM (allowed: false) فوراً إذا كانت: سهماً مرمّزاً (Tokenized Stock / bStocks / أسهم شركات)، أو قمار/مراهنات، أو محتوى بالغين، أو خمور/مخدرات، أو منصة إقراض/اقتراض ربوية (Lending/Borrowing).
+2. أرجع HALAL (allowed: true) فقط إذا كانت عملة رقمية لمشروع تقني واضح ومباح النشاط.
 أرجع JSON فقط:
-{{"allowed": true, "verdict": "HALAL", "project_name": "{cg['name']}", "sector_ar": "القطاع بالعربية", "project_summary_ar": "وصف سطر بالعربية", "reason_ar": "سبب الحكم"}}
+{{"allowed": false, "verdict": "HARAM", "project_name": "{cg['name']}", "sector_ar": "القطاع بالعربية", "project_summary_ar": "وصف سطر بالعربية", "reason_ar": "سبب الحكم"}}
 """
     ai_res = call_gemini(state, prompt)
     if isinstance(ai_res, dict):
-        allowed = bool(ai_res.get("allowed", True)) and str(ai_res.get("verdict", "HALAL")).upper() != "HARAM"
+        allowed = bool(ai_res.get("allowed", False)) and str(ai_res.get("verdict", "HARAM")).upper() == "HALAL"
         info = {
             "allowed": allowed,
             "verdict": "HALAL" if allowed else "HARAM",
             "project_name": str(ai_res.get("project_name") or cg["name"]),
             "sector_ar": str(ai_res.get("sector_ar") or sector_txt),
             "project_summary_ar": str(ai_res.get("project_summary_ar") or ""),
-            "reason_ar": str(ai_res.get("reason_ar") or "نشاط تقني مباح"),
+            "reason_ar": str(ai_res.get("reason_ar") or ("نشاط تقني مباح" if allowed else "مستبعد احترازياً")),
             "ts": now_ts
         }
-        if cg.get("ok") or not allowed:
-            cache[sym] = info
+        cache[sym] = info
         return allowed, info["reason_ar"], info
 
-    return True, "نشاط تقني مباح", {"project_name": cg["name"], "sector_ar": sector_txt}
+    # فرامل الطوارئ (Fail-Closed): عند وجود ضغط على خوادم Gemini ارفض العملة مؤقتاً ولا تدخلها
+    return False, "تعذر التحقق بسبب ضغط مؤقت على خوادم الذكاء الاصطناعي (فرامل الأمان مفعّلة)", {"project_name": cg["name"], "sector_ar": sector_txt}
 
 
 def cleanup_non_compliant_active_trades(state, binance_all, gate_all):
@@ -550,10 +548,13 @@ def cleanup_non_compliant_active_trades(state, binance_all, gate_all):
         return
     remaining = []
     removed_msgs = []
+    cache = state.get("shariah_cache", {})
     for tr in active:
         sym = tr["base"]
-        allowed, reason, _ = auto_verify_coin_shariah(state, sym, use_ai_for_unknown=False)
-        if not allowed:
+        cached = cache.get(sym)
+        explicitly_banned = isinstance(cached, dict) and (cached.get("allowed") is False)
+        if is_tokenized_stock_base(sym) or sym in ETHICAL_BLOCKED_BASES or any(sub in sym for sub in ETHICAL_BLOCKED_SUBSTRINGS) or explicitly_banned:
+            reason = str(cached.get("reason_ar", "محظورة بالفلتر الشرعي/الأصول")) if explicitly_banned else "سهم مرمّز أو نشاط محظور تلقائياً"
             ex = tr.get("exchange", "Binance")
             entry = float(tr["entry"])
             cur_info = (gate_all or {}).get(sym) if ex == "Gate.io" else (binance_all or {}).get(sym)
@@ -751,7 +752,7 @@ def check_coin_shariah_and_project(state, symbol, binance_all=None, gate_all=Non
             parts.append(f"Gate.io: <code>{g_info['price']}</code> ({g_info['chg_24h']:+.1f}%)")
         market_line = "\n💵 <b>السعر الحي:</b> " + " | ".join(parts)
 
-    badge = "✅ <b>مباحة النشاط (تجوز المضاربة الفورية Spot)</b>" if allowed else "🚫 <b>محرمة النشاط (مستبعدة تلقائياً)</b>"
+    badge = "✅ <b>مباحة النشاط (تجوز المضاربة الفورية Spot)</b>" if allowed else "🚫 <b>محرمة النشاط / مستبعدة (فرامل الأمان)</b>"
     proj_name = info.get("project_name", sym)
     sector = info.get("sector_ar", "غير محدد")
     summary = info.get("project_summary_ar", "")
@@ -822,7 +823,7 @@ def inspect_news_coin_snapshot(state, base, b_info, g_info):
     if not is_valid_base(base):
         return None, "مستبعدة بالفلتر الأخلاقي/الأصول"
 
-    allowed, shariah_reason, shariah_info = auto_verify_coin_shariah(state, base, use_ai_for_unknown=False)
+    allowed, shariah_reason, shariah_info = auto_verify_coin_shariah(state, base, use_ai_for_unknown=True)
     if not allowed:
         return None, f"مستبعدة شرعياً ({shariah_reason})"
 
@@ -1255,7 +1256,7 @@ def process_telegram_commands(state, binance_all=None, gate_all=None):
             news_status = "مفعّل 🟢 (5 مصادر موثوقة)" if state.get("news_enabled", True) else "متوقف 🔕"
             send_telegram(
                 f"⚡ <b>حالة القناص الهجين — Sniper V22.5 Breathing Room</b>\n"
-                f"• الحالة: {'⏸️ متوقف مؤقتاً' if state.get('paused') else '🟢 نشط يومياً (مساحة تنفس للصفقات + سقف خسارة 3.8% + قفل التعادل الحقيقي)'}\n"
+                f"• الحالة: {'⏸️ متوقف مؤقتاً' if state.get('paused') else '🟢 نشط يومياً (فرامل الأمان الصارمة Fail-Closed + حظر الأسهم المرمّزة + قفل التعادل الحقيقي)'}\n"
                 f"• الفحص الشرعي التلقائي (CoinGecko + AI): <b>مفعّل تلقائياً 100% 🛡️</b>\n"
                 f"• رادار الأخبار: <b>{news_status}</b>\n"
                 f"• رأس المال: <b>{state.get('capital_usd', DEFAULT_CAPITAL_USD):,.0f}$</b> | المخاطرة: <b>{state.get('risk_pct', RISK_PER_TRADE_PCT)}%</b>\n"
@@ -1440,7 +1441,7 @@ def is_tokenized_stock_base(base):
     b = base.upper().strip()
     if b in BSTOCK_TICKERS or b in US_EQUITY_ROOTS:
         return True
-    if len(b) >= 4 and b.endswith("B") and b[:-1] in US_EQUITY_ROOTS:
+    if len(b) >= 3 and b.endswith("B") and b[:-1] in US_EQUITY_ROOTS:
         return True
     return False
 
@@ -2502,7 +2503,7 @@ def call_gemini(state, prompt):
     now_ts = int(time.time())
     if now_ts - int(state.get("last_gemini_alert_ts", 0)) >= 6 * 3600:
         state["last_gemini_alert_ts"] = now_ts
-        send_telegram("⚠️ <b>تنبيه نظام:</b> ضغط مؤقت على خوادم Gemini في هذه الدورة؛ سيعاود البوت المحاولة تلقائياً في الدورة القادمة.")
+        send_telegram("⚠️ <b>تنبيه نظام:</b> ضغط مؤقت على خوادم Gemini في هذه الدورة؛ تم تفعيل فرامل الأمان (عدم دخول صفقات جديدة) لحين استقرار الخوادم.")
     return None
 
 
@@ -2528,7 +2529,7 @@ def select_signals_dual_ai(state, regime, candidates):
 المحرك النشط حالياً: {engine_desc}.
 
 أولاً — الفلتر الأخلاقي والشرعي الإلزامي (لا يُستثنى منه أي عملة):
-- استبعد تماماً ولا تُرجع أي عملة يقوم مشروعها الأساسي على: القمار والمراهنات (Gambling/Betting/Casino)، الدعارة أو محتوى البالغين (Adult/NSFW)، الخمور والمخدرات (Alcohol/Cannabis)، أو المنصات الربوية الصرفة للإقراض بفائدة (Lending/Borrowing Protocols)، أو أسهم البورصة المرمّزة.
+- استبعد تماماً ولا تُرجع أي عملة يقوم مشروعها الأساسي على: القمار والمراهنات (Gambling/Betting/Casino)، الدعارة أو محتوى البالغين (Adult/NSFW)، الخمور والمخدرات (Alcohol/Cannabis)، أو المنصات الربوية الصرفة للإقراض بفائدة (Lending/Borrowing Protocols)، أو أسهم البورصة المرمّزة (Tokenized Stocks / bStocks).
 
 ثانياً — قواعد خطة الصفقة:
 1. اجعل `entry_high` مساوياً للسعر الحالي `price`، واجعل `entry_low` منطقة شراء منطقية أقل من `entry_high` بنسبة 0.8% إلى 1.8%.
@@ -2691,7 +2692,7 @@ def main():
             continue
         allowed, shariah_reason, shariah_info = auto_verify_coin_shariah(state, c["base"], use_ai_for_unknown=True)
         if not allowed:
-            log.info(f"🛡️ استبعاد {c['base']} تلقائياً بالفلتر الشرعي: {shariah_reason}")
+            log.info(f"🛡️ استبعاد {c['base']} تلقائياً بالفلتر الشرعي/فرامل الأمان: {shariah_reason}")
             continue
         c.update(ctx)
         c["project_name"] = shariah_info.get("project_name", c["base"])
@@ -2707,11 +2708,14 @@ def main():
         state["force_scan_report"] = False
         all_analyzed.sort(key=lambda x: (x["score"], x["taker_buy_pct"]), reverse=True)
         top_watch = []
+        cache = state.get("shariah_cache", {})
         for w in all_analyzed:
-            ok_s, _, s_inf = auto_verify_coin_shariah(state, w["base"], use_ai_for_unknown=False)
-            if ok_s:
-                w["sector_ar"] = s_inf.get("sector_ar", "تقنية")
-                top_watch.append(w)
+            sym_w = w["base"]
+            cached_w = cache.get(sym_w)
+            if isinstance(cached_w, dict) and cached_w.get("allowed") is False:
+                continue
+            w["sector_ar"] = (cached_w.get("sector_ar", "تقنية") if isinstance(cached_w, dict) else "قيد التحقق")
+            top_watch.append(w)
             if len(top_watch) >= 3:
                 break
 
@@ -2730,7 +2734,7 @@ def main():
         )
 
         if top_watch:
-            w_lines = [diag_header + "📋 <b>أقرب 3 عملات مباحة وسبب عدم إرسالها كصفقة:</b>\n"]
+            w_lines = [diag_header + "📋 <b>أقرب 3 عملات مرشحة وسبب عدم إرسالها كصفقة:</b>\n"]
             for i, w in enumerate(top_watch, 1):
                 reasons = []
                 if not can_trade:
@@ -2755,7 +2759,7 @@ def main():
         else:
             send_telegram(
                 diag_header +
-                "⚠️ <b>السبب:</b> السوق في حالة ركود/ترقّب شديد، ولم تصل أي عملة مباحة حتى للتقييم الفني المبدئي في هذه اللحظة."
+                "⚠️ <b>السبب:</b> السوق في حالة ركود/ترقّب شديد، ولم تصل أي عملة للتقييم الفني المبدئي في هذه اللحظة."
             )
 
     if not can_trade:
