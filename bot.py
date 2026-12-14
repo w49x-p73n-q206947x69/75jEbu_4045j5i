@@ -2126,9 +2126,10 @@ def enrich_whales_stage2(item):
     return item
 
 
-def get_recent_candle_peak_and_trough(base, exchange, cur_price, opened_ts=0):
+def get_recent_candle_peak_and_trough(base, exchange, cur_price, opened_ts=0, sl_updated_ts=0):
     peak_p = cur_price
     trough_p = cur_price
+    trough_since = max(opened_ts, sl_updated_ts)
     try:
         if exchange == "Binance":
             r = SESSION.get(f"{BINANCE_API}/api/v3/klines", params={"symbol": f"{base}USDT", "interval": "5m", "limit": 3}, timeout=6)
@@ -2138,7 +2139,9 @@ def get_recent_candle_peak_and_trough(base, exchange, cur_price, opened_ts=0):
                     valid_k = [k for k in kl if (int(k[0]) // 1000) >= opened_ts]
                     if valid_k:
                         peak_p = max([float(k[2]) for k in valid_k] + [cur_price])
-                        trough_p = min([float(k[3]) for k in valid_k] + [cur_price])
+                    trough_k = [k for k in kl if (int(k[0]) // 1000) >= trough_since]
+                    if trough_k:
+                        trough_p = min([float(k[3]) for k in trough_k] + [cur_price])
         elif exchange == "Gate.io":
             r = SESSION.get(f"{GATE_API}/spot/candlesticks", params={"currency_pair": f"{base}_USDT", "interval": "5m", "limit": 3}, timeout=6)
             if r.ok:
@@ -2148,7 +2151,9 @@ def get_recent_candle_peak_and_trough(base, exchange, cur_price, opened_ts=0):
                     valid_k = [k for k in kl if int(float(k[0])) >= opened_ts]
                     if valid_k:
                         peak_p = max([float(k[3]) for k in valid_k] + [cur_price])
-                        trough_p = min([float(k[4]) for k in valid_k] + [cur_price])
+                    trough_k = [k for k in kl if int(float(k[0])) >= trough_since]
+                    if trough_k:
+                        trough_p = min([float(k[4]) for k in trough_k] + [cur_price])
     except Exception:
         pass
     return peak_p, trough_p
@@ -2211,7 +2216,9 @@ def monitor_active_trades(state, binance_all, gate_all, market_shock=False):
         tr["missing_ticks"] = 0
         cur = info["price"]
         opened_ts = int(tr.get("opened_ts", now_ts))
-        peak_5m, trough_5m = get_recent_candle_peak_and_trough(base, exch, cur, opened_ts)
+        sl_updated_ts = int(tr.get("sl_updated_ts", opened_ts))
+        peak_5m, trough_5m = get_recent_candle_peak_and_trough(base, exch, cur, opened_ts, sl_updated_ts)
+        sl_raised_this_tick = False
 
         entry = float(tr["entry"])
         tp1 = float(tr["tp1"])
@@ -2296,6 +2303,8 @@ def monitor_active_trades(state, binance_all, gate_all, market_shock=False):
 
             if candidate_sl > sl * 1.003 and candidate_sl < cur:
                 tr["sl"] = candidate_sl
+                tr["sl_updated_ts"] = now_ts
+                sl_raised_this_tick = True
                 new_sl_pct = ((candidate_sl - entry) / entry) * 100.0
 
                 if is_be_stage:
@@ -2320,7 +2329,7 @@ def monitor_active_trades(state, binance_all, gate_all, market_shock=False):
 
         # 3. فحص ضرب وقف الخسارة المتحرك
         sl = float(tr["sl"])
-        if cur <= sl or trough_5m <= sl:
+        if cur <= sl or (not sl_raised_this_tick and trough_5m <= sl):
             exit_price = cur if cur <= sl else sl
             raw_pnl = ((exit_price - entry) / entry) * 100.0
             net_pnl = round(raw_pnl - ROUND_TRIP_FEE_PCT, 2)
@@ -2369,6 +2378,7 @@ def monitor_active_trades(state, binance_all, gate_all, market_shock=False):
                     tight_whale_sl = format_price_smart(entry + ((cur - entry) * 0.5))
                     if tight_whale_sl > sl and tight_whale_sl < cur * 0.985:
                         tr["sl"] = tight_whale_sl
+                        tr["sl_updated_ts"] = now_ts
                         whale_sl_note = f"\n• 🛡️ تذبذب بيعي غير طبيعي: تم رفع الوقف تلقائياً إلى <code>{tight_whale_sl}</code> لحماية 50% من الربح."
                 updates.append(
                     f"🐋 <b>رصد تذبذب غير طبيعي (تفريغ حيتان) — {base}/USDT ({exch})!</b>\n"
