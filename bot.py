@@ -6,7 +6,6 @@ import time
 import html
 import json
 import logging
-import threading
 import xml.etree.ElementTree as ET
 from email.utils import parsedate_to_datetime
 from datetime import datetime, timezone, timedelta
@@ -68,7 +67,7 @@ MAX_FUNDING_RATE_PCT = 0.06
 MAX_TP1_GAIN_PCT = 8.5
 MAX_TP2_GAIN_PCT = 16.0
 MIN_SL_DIST_PCT = 2.2
-MAX_SL_DIST_PCT = 3.8
+MAX_SL_DIST_PCT = 3.2
 MAX_ACTIVE_TRADES = 8
 MAX_NEW_PICKS_BULL = 3
 MAX_NEW_PICKS_DIP = 2
@@ -86,8 +85,8 @@ DEFAULT_TUNING = {
     "max_rsi_mom": 63.0,
     "min_adx_mom": 19.0,
     "min_mfi_mom": 48.0,
-    "min_rr_ratio": 1.35,
-    "min_score": 58,
+    "min_rr_ratio": 1.50,
+    "min_score": 62,
 }
 
 try:
@@ -136,27 +135,11 @@ BLOCKED_CG_KEYWORDS = (
 logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
 log = logging.getLogger("SniperV22")
 
-_THREAD_LOCAL = threading.local()
-
-
-def get_session():
-    sess = getattr(_THREAD_LOCAL, "session", None)
-    if sess is None:
-        sess = requests.Session()
-        sess.trust_env = False
-        sess.mount("https://", HTTPAdapter(pool_connections=20, pool_maxsize=20, max_retries=2))
-        sess.mount("http://", HTTPAdapter(pool_connections=10, pool_maxsize=10, max_retries=2))
-        sess.headers.update({"User-Agent": "SniperV22ActiveDaily/2.2.7-AdaptiveTrail"})
-        _THREAD_LOCAL.session = sess
-    return sess
-
-
-class _SessionProxy:
-    def __getattr__(self, name):
-        return getattr(get_session(), name)
-
-
-SESSION = _SessionProxy()
+SESSION = requests.Session()
+SESSION.trust_env = False
+SESSION.mount("https://", HTTPAdapter(pool_connections=50, pool_maxsize=50, max_retries=2))
+SESSION.mount("http://", HTTPAdapter(pool_connections=10, pool_maxsize=10, max_retries=2))
+SESSION.headers.update({"User-Agent": "SniperV22ActiveDaily/2.2.7-AdaptiveTrail"})
 GEMINI_CALL_COUNT = 0
 COINGECKO_CACHE = {}
 GIST_CSV_BUFFER = ""
@@ -256,8 +239,8 @@ def _apply_state_migrations(base, data):
     base["tuning"]["max_rsi_dip"] = max(29.0, min(float(base["tuning"].get("max_rsi_dip", 35.0)), 39.0))
     base["tuning"]["max_bb_pos_dip"] = max(14.0, min(float(base["tuning"].get("max_bb_pos_dip", 22.0)), 28.0))
     base["tuning"]["max_rsi_mom"] = max(58.0, min(float(base["tuning"].get("max_rsi_mom", 63.0)), 66.0))
-    base["tuning"]["min_score"] = max(54, min(int(base["tuning"].get("min_score", 58)), 66))
-    base["tuning"]["min_rr_ratio"] = max(1.25, min(float(base["tuning"].get("min_rr_ratio", 1.35)), 1.50))
+    base["tuning"]["min_score"] = max(58, min(int(base["tuning"].get("min_score", 62)), 68))
+    base["tuning"]["min_rr_ratio"] = max(1.35, min(float(base["tuning"].get("min_rr_ratio", 1.50)), 1.60))
     return base
 
 
@@ -461,10 +444,6 @@ def fetch_coingecko_profile(symbol):
     profile = {"name": sym, "categories": [], "description": "", "ok": False}
     try:
         r = SESSION.get(f"{COINGECKO_API}/search", params={"query": sym}, timeout=8)
-        if r.status_code == 429:
-            log.warning(f"تم بلوغ حد طلبات CoinGecko مؤقتاً أثناء البحث عن {sym} (HTTP 429)")
-            time.sleep(2.5)
-            return profile
         if r.ok:
             coins = r.json().get("coins", [])
             exact = [c for c in coins if str(c.get("symbol", "")).upper() == sym]
@@ -472,16 +451,11 @@ def fetch_coingecko_profile(symbol):
             if target_coin and target_coin.get("id"):
                 cg_id = target_coin["id"]
                 profile["name"] = target_coin.get("name", sym)
-                time.sleep(0.4)
                 r2 = SESSION.get(
                     f"{COINGECKO_API}/coins/{cg_id}",
                     params={"localization": "false", "tickers": "false", "market_data": "false", "community_data": "false", "developer_data": "false"},
                     timeout=8
                 )
-                if r2.status_code == 429:
-                    log.warning(f"تم بلوغ حد طلبات CoinGecko مؤقتاً أثناء جلب {cg_id} (HTTP 429)")
-                    time.sleep(2.5)
-                    return profile
                 if r2.ok:
                     c_data = r2.json()
                     profile["categories"] = [c for c in (c_data.get("categories") or []) if c]
@@ -490,7 +464,7 @@ def fetch_coingecko_profile(symbol):
                     profile["ok"] = True
             elif not coins:
                 profile["ok"] = True
-        time.sleep(1.3)
+        time.sleep(0.5)
     except Exception as e:
         log.warning(f"تعذر جلب بيانات CoinGecko لـ {sym}: {e}")
 
@@ -978,14 +952,14 @@ def process_news_driven_trades(state, raw_news=None, force_manual=False, binance
 }}
 """
     res = call_gemini(state, prompt)
-    if not isinstance(res, dict):
-        return
-
     for n in fresh_news:
         seen_links.add(n["link"])
         seen_titles.add(n["title"].lower())
     state["seen_news_links"] = list(seen_links)[-250:]
     state["seen_news_titles"] = list(seen_titles)[-250:]
+
+    if not isinstance(res, dict):
+        return
 
     warnings = res.get("portfolio_warnings") or []
     for w in warnings:
@@ -1061,7 +1035,7 @@ def evolve_bot_mathematically(state, allow_loosen=True):
     now_ts = int(time.time())
 
     last_sig_ts = int(state.get("last_signal_created_ts", now_ts))
-    if allow_loosen and not unevaluated and (now_ts - last_sig_ts) >= 4 * 3600:
+    if allow_loosen and not unevaluated and (now_ts - last_sig_ts) >= 10 * 3600:
         old_rsi = tuning["max_rsi_dip"]
         old_whale = tuning["min_whale_buy_normal"]
         tuning["max_rsi_dip"] = round(min(39.0, tuning["max_rsi_dip"] + 1.0), 1)
@@ -1069,7 +1043,7 @@ def evolve_bot_mathematically(state, allow_loosen=True):
         state["last_signal_created_ts"] = now_ts
         if tuning["max_rsi_dip"] != old_rsi or tuning["min_whale_buy_normal"] != old_whale:
             msg = (
-                f"معايرة هدوء السوق (4س): "
+                f"معايرة هدوء السوق (10س): "
                 f"RSI القاع {old_rsi}→{tuning['max_rsi_dip']} | "
                 f"الحيتان {old_whale}%→{tuning['min_whale_buy_normal']}%"
             )
@@ -1421,8 +1395,8 @@ def get_market_regime():
     engine_mode = "MOMENTUM" if is_bull_trend else "DIP_HUNTER"
 
     extreme_panic = fng_val <= 10
-    daily_crash_defensive = (btc_24h <= -5.5) or (eth_24h <= -6.5)
-    daily_crash_halt = ((btc_24h <= -9.0) or (eth_24h <= -10.0)) and not (btc_1h > 0.4)
+    daily_crash_defensive = (btc_24h <= -3.5) or (eth_24h <= -4.5)
+    daily_crash_halt = ((btc_24h <= -5.0) or (eth_24h <= -6.0)) and not (btc_1h > 0.5)
 
     defensive = (
         btc_1h_bleeding
@@ -2126,10 +2100,9 @@ def enrich_whales_stage2(item):
     return item
 
 
-def get_recent_candle_peak_and_trough(base, exchange, cur_price, opened_ts=0, sl_updated_ts=0):
+def get_recent_candle_peak_and_trough(base, exchange, cur_price, opened_ts=0):
     peak_p = cur_price
     trough_p = cur_price
-    trough_since = max(opened_ts, sl_updated_ts)
     try:
         if exchange == "Binance":
             r = SESSION.get(f"{BINANCE_API}/api/v3/klines", params={"symbol": f"{base}USDT", "interval": "5m", "limit": 3}, timeout=6)
@@ -2139,9 +2112,7 @@ def get_recent_candle_peak_and_trough(base, exchange, cur_price, opened_ts=0, sl
                     valid_k = [k for k in kl if (int(k[0]) // 1000) >= opened_ts]
                     if valid_k:
                         peak_p = max([float(k[2]) for k in valid_k] + [cur_price])
-                    trough_k = [k for k in kl if (int(k[0]) // 1000) >= trough_since]
-                    if trough_k:
-                        trough_p = min([float(k[3]) for k in trough_k] + [cur_price])
+                        trough_p = min([float(k[3]) for k in valid_k] + [cur_price])
         elif exchange == "Gate.io":
             r = SESSION.get(f"{GATE_API}/spot/candlesticks", params={"currency_pair": f"{base}_USDT", "interval": "5m", "limit": 3}, timeout=6)
             if r.ok:
@@ -2151,9 +2122,7 @@ def get_recent_candle_peak_and_trough(base, exchange, cur_price, opened_ts=0, sl
                     valid_k = [k for k in kl if int(float(k[0])) >= opened_ts]
                     if valid_k:
                         peak_p = max([float(k[3]) for k in valid_k] + [cur_price])
-                    trough_k = [k for k in kl if int(float(k[0])) >= trough_since]
-                    if trough_k:
-                        trough_p = min([float(k[4]) for k in trough_k] + [cur_price])
+                        trough_p = min([float(k[4]) for k in valid_k] + [cur_price])
     except Exception:
         pass
     return peak_p, trough_p
@@ -2216,9 +2185,7 @@ def monitor_active_trades(state, binance_all, gate_all, market_shock=False):
         tr["missing_ticks"] = 0
         cur = info["price"]
         opened_ts = int(tr.get("opened_ts", now_ts))
-        sl_updated_ts = int(tr.get("sl_updated_ts", opened_ts))
-        peak_5m, trough_5m = get_recent_candle_peak_and_trough(base, exch, cur, opened_ts, sl_updated_ts)
-        sl_raised_this_tick = False
+        peak_5m, trough_5m = get_recent_candle_peak_and_trough(base, exch, cur, opened_ts)
 
         entry = float(tr["entry"])
         tp1 = float(tr["tp1"])
@@ -2277,7 +2244,6 @@ def monitor_active_trades(state, binance_all, gate_all, market_shock=False):
 
         candidate_sl = None
         trail_label = ""
-        is_be_stage = False
 
         if tp1_progress >= 1.0:
             # بعد اختراق TP1: تضييق التتبع إلى 45% من مسافة الوقف الأصلي لحماية أرباح الموجة
@@ -2295,7 +2261,6 @@ def monitor_active_trades(state, binance_all, gate_all, market_shock=False):
             # قطع 55% من الطريق إلى TP1: تأمين نقطة الدخول والرسوم فقط (+0.35%) وترك مساحة تنفس كاملة
             candidate_sl = be_floor_sl
             trail_label = "تأمين رأس المال والرسوم"
-            is_be_stage = True
 
         if candidate_sl is not None:
             if candidate_sl >= entry and candidate_sl < be_floor_sl:
@@ -2303,18 +2268,16 @@ def monitor_active_trades(state, binance_all, gate_all, market_shock=False):
 
             if candidate_sl > sl * 1.003 and candidate_sl < cur:
                 tr["sl"] = candidate_sl
-                tr["sl_updated_ts"] = now_ts
-                sl_raised_this_tick = True
                 new_sl_pct = ((candidate_sl - entry) / entry) * 100.0
 
-                if is_be_stage:
+                if not tr.get("be_hit") and new_sl_pct >= 0.35 and new_sl_pct <= 0.45:
                     tr["be_hit"] = True
                     step_msg = (
                         f"🔒 <b>تأمين الدخول والرسوم (55% من الهدف) — {base}/USDT ({exch})</b>\n"
                         f"• بعد صعود العملة إلى <code>{highest_price}</code> (<b>+{peak_pnl_pct:.2f}%</b>)\n"
                         f"• 🛡️ تم رفع الوقف إلى <code>{candidate_sl}</code> (<b>{new_sl_pct:+.2f}%</b>) وترك مساحة حرة للوصول لـ TP1"
                     )
-                else:
+                elif new_sl_pct > 0.45:
                     tr["be_hit"] = True
                     tr["mid_lock_hit"] = True
                     mode_icon = "🚀" if tr.get("tp2_hit") else ("🎯" if tr.get("tp1_hit") else "📈")
@@ -2329,7 +2292,7 @@ def monitor_active_trades(state, binance_all, gate_all, market_shock=False):
 
         # 3. فحص ضرب وقف الخسارة المتحرك
         sl = float(tr["sl"])
-        if cur <= sl or (not sl_raised_this_tick and trough_5m <= sl):
+        if cur <= sl or trough_5m <= sl:
             exit_price = cur if cur <= sl else sl
             raw_pnl = ((exit_price - entry) / entry) * 100.0
             net_pnl = round(raw_pnl - ROUND_TRIP_FEE_PCT, 2)
@@ -2378,7 +2341,6 @@ def monitor_active_trades(state, binance_all, gate_all, market_shock=False):
                     tight_whale_sl = format_price_smart(entry + ((cur - entry) * 0.5))
                     if tight_whale_sl > sl and tight_whale_sl < cur * 0.985:
                         tr["sl"] = tight_whale_sl
-                        tr["sl_updated_ts"] = now_ts
                         whale_sl_note = f"\n• 🛡️ تذبذب بيعي غير طبيعي: تم رفع الوقف تلقائياً إلى <code>{tight_whale_sl}</code> لحماية 50% من الربح."
                 updates.append(
                     f"🐋 <b>رصد تذبذب غير طبيعي (تفريغ حيتان) — {base}/USDT ({exch})!</b>\n"
@@ -2569,7 +2531,7 @@ def select_signals_dual_ai(state, regime, candidates):
 
 ثانياً — قواعد خطة الصفقة:
 1. اجعل `entry_high` مساوياً للسعر الحالي `price`، واجعل `entry_low` منطقة شراء منطقية أقل من `entry_high` بنسبة 0.8% إلى 1.8%.
-2. اعتمد على `suggested_sl` لوضع وقف خسارة (`sl`) بمسافة دقيقة بين 2.2% و 3.8% أسفل الدخول.
+2. اعتمد على `suggested_sl` لوضع وقف خسارة (`sl`) بمسافة دقيقة بين 2.2% و 3.2% أسفل الدخول.
 3. اجعل `tp1` هدف تأمين بعائد للمخاطرة لا يقل عن {tuning['min_rr_ratio']} (وبحد أقصى +8.5%)، واجعل `tp2` بداية انطلاق الموجة المفتوحة (حتى +16%، والنظام يكمّل بتتبع متحرك متدرج وإغلاق ذكي عند انكسار القمة).
 4. أعط الفرص القوية فعلاً والمباحة النشاط تقييماً من 8 إلى 10، واكتب `whale_read` (توضيح تجميع الحيتان الحقيقي وصافي السيولة الداخلة وتجاوز الطلبات الوهمية) و `tech_read` بلغة عربية مالية واضحة دون ذكر أي أسماء متغيرات برمجية بالإنجليزية.
 
@@ -2669,7 +2631,7 @@ def main():
         ref = (b_i if b_i["vol_usd"] >= g_i["vol_usd"] else g_i) if (b_i and g_i) else (b_i or g_i)
         chg = ref["chg_24h"]
         if engine_mode == "DIP_HUNTER":
-            in_range = (-32.0 <= chg <= 4.5)
+            in_range = (-18.0 <= chg <= 3.0)
         else:
             in_range = (-2.5 <= chg <= 22.0)
         if in_range:
@@ -2685,7 +2647,7 @@ def main():
         req_whale = max(req_whale, 57.0)
     if regime.get("extreme_panic"):
         req_whale = max(req_whale, 56.0)
-    min_score = int(tuning.get("min_score", 58))
+    min_score = int(tuning.get("min_score", 62))
 
     stage1_passed = []
     with ThreadPoolExecutor(max_workers=25) as ex:
