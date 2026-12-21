@@ -2916,7 +2916,7 @@ def call_gemini(state, prompt):
             "responseMimeType": "application/json",
         },
     }
-    for model in models_to_try:
+    for attempt_idx, model in enumerate(models_to_try):
         for use_thinking in (True, False):
             payload = thinking_payload if use_thinking else base_payload
             try:
@@ -2938,11 +2938,11 @@ def call_gemini(state, prompt):
                 if r.status_code == 400 and use_thinking:
                     continue
                 if r.status_code in (429, 503):
-                    time.sleep(1.5)
+                    time.sleep(2.5 + (attempt_idx * 2.0))
                 break
             except Exception as e:
                 log.warning(f"خطأ أثناء استدعاء {model} ({type(e).__name__})")
-                time.sleep(1.0)
+                time.sleep(1.5)
                 break
 
     now_ts = int(time.time())
@@ -3064,8 +3064,12 @@ def skeptic_review_signals(state, regime, candidates, proposed_signals):
 }}
 """
     res = call_gemini(state, prompt)
-    # في حال فشل Gemini المؤقت في خطوة المراجعة، نمرر الصفقات الأصلية دون تعطيل النظام
+    # في حال فشل Gemini المؤقت في خطوة المراجعة، نمرر الصفقات الأصلية مع وسم صريح بأنها لم تُراجع
     if not isinstance(res, dict) or not res.get("reviews"):
+        log.warning("🕵️ [المُشكّك] تعذّرت المراجعة بسبب ضغط مؤقت على Gemini — تمرير الصفقات مع تنبيه صريح.")
+        for sig in proposed_signals:
+            sig["skeptic_skipped"] = True
+            sig["skeptic_note"] = "تم تخطي مراجعة المُشكّك مؤقتاً بسبب ضغط خوادم Gemini (HTTP 503) — تعامل بحذر إضافي."
         return proposed_signals
 
     review_map = {
@@ -3474,7 +3478,11 @@ def main():
                     f"🐋 <b>المحافظ والتجميع ({exch}):</b> شراء فوري <b>{c['taker_buy_pct']}%</b> | صافي السيولة (CVD): <b>{cvd_sign}{c.get('net_delta_usd', 0):,.0f}$</b> | تجميع مقسّم (TWAP): <b>{c['twap_clusters']} موجات</b> | دعم الأوردر بوك: {ob_note} | تمويل: {f_txt}\n"
                     f"📊 <b>قراءة المؤشرات:</b> {html.escape(str(sig.get('tech_read', '')))}\n"
                     f"🧠 <b>قراءة المحافظ والتجميع:</b> {html.escape(str(sig.get('whale_read', '')))}\n"
-                    + (f"🕵️ <b>رأي المُشكّك (موافقة):</b> {html.escape(str(sig['skeptic_note']))}\n" if sig.get("skeptic_note") else "")
+                    + (
+                        f"⚠️ <b>رأي المُشكّك (تم التخطي):</b> {html.escape(str(sig['skeptic_note']))}\n"
+                        if sig.get("skeptic_skipped")
+                        else (f"🕵️ <b>رأي المُشكّك (موافقة):</b> {html.escape(str(sig['skeptic_note']))}\n" if sig.get("skeptic_note") else "")
+                    )
                     + f"🎯 <b>الخطة:</b> دخول <code>{entry_low}</code> - <code>{entry_high}</code>\n"
                     f"   • هدف 1 (تأمين): <code>{tp1}</code> (<b>+{((tp1 - entry_high) / entry_high) * 100.0:.1f}%</b>) | هدف 2 (ركوب الموجة 🚀): <code>{tp2}</code> (<b>+{((tp2 - entry_high) / entry_high) * 100.0:.1f}%+</b>)\n"
                     f"   • وقف خسارة: <code>{sl}</code> (<b>{((sl - entry_high) / entry_high) * 100.0:.1f}%</b>)\n"
