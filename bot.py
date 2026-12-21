@@ -3000,6 +3000,107 @@ def select_signals_dual_ai(state, regime, candidates):
     return res.get("signals") or []
 
 
+def skeptic_review_signals(state, regime, candidates, proposed_signals):
+    """
+    الموظف الثاني: المُشكّك (Devil's Advocate).
+    يستلم الصفقات التي رشحها المحلل الفني ويحاول كشف أي فخ أو ضعف فيها قبل الإرسال.
+    """
+    if not proposed_signals:
+        return []
+
+    cand_map = {c["base"]: c for c in candidates}
+    review_pack = []
+    for sig in proposed_signals:
+        base = str(sig.get("base", "")).upper().strip()
+        if base in cand_map:
+            c = cand_map[base]
+            review_pack.append({
+                "base": base,
+                "proposed_confidence": sig.get("confidence"),
+                "strategy": sig.get("strategy"),
+                "entry_low": sig.get("entry_low"),
+                "entry_high": sig.get("entry_high"),
+                "tp1": sig.get("tp1"),
+                "sl": sig.get("sl"),
+                "price": c["price"],
+                "chg_24h": c["chg_24h"],
+                "vol_usd_m": c["total_vol_m"],
+                "rsi_1h": c["rsi"],
+                "mfi_1h": c["mfi"],
+                "taker_buy_pct": c["taker_buy_pct"],
+                "net_delta_usd": c.get("net_delta_usd", 0),
+                "twap_clusters": c["twap_clusters"],
+                "ob_support_pct": c["ob_support_pct"],
+                "is_spoofed": c.get("is_spoofed", False),
+                "spread_pct": c["spread_pct"],
+                "funding_rate_pct": c.get("funding_rate_pct"),
+                "context_4h": c.get("context_4h", ""),
+            })
+
+    if not review_pack:
+        return proposed_signals
+
+    prompt = f"""
+أنت «المُشكّك / مدير المخاطر النقدي» في فريق Sniper V22.11.
+مهمتك ليست الموافقة، بل **مهاجمة الصفقات المقترحة والبحث عن سبب لرفضها** (فخ صعودي Bull Trap، ضعف سيولة، تشبّع خفي، جدار وهمي في الأوردر بوك، تمويل مرتفع، أو توقيت خطر مع البيتكوين).
+
+حالة السوق الآن:
+- BTC: {regime['btc_price']}$ | 15د: {regime['btc_15m']:+.2f}% | 1س: {regime['btc_1h']:+.2f}% | 24س: {regime['btc_24h']:+.2f}% | 4H صاعد: {regime['btc_4h_bullish']} | الخوف والطمع: {regime['fng_val']}
+
+الصفقات المقترحة من المحلل الفني:
+{json.dumps(review_pack, ensure_ascii=False)}
+
+القواعد:
+1. أعط `REJECT` إذا وجدت خطراً حقيقياً (مثل: طلبات وهمية + ضعف شراء فوري، أو تباين خطير بين 4H والدخول، أو مطاردة قمة واضحة).
+2. أعط `APPROVE` فقط للصفقات التي لم تجد فيها ثغرة قاتلة.
+3. يمكنك خفض `adjusted_confidence` (بين 1 و 10) إذا كانت الصفقة جيدة لكن فيها تحفظ بسيط.
+4. اكتب `skeptic_note` في سطر واحد واضح بالعربية يشرح **لماذا نجت الصفقة** أو **لماذا رُفضت**.
+
+أرجع JSON بهذه البنية الدقيقة فقط:
+{{
+  "reviews": [
+    {{"base": "XRP", "verdict": "APPROVE", "adjusted_confidence": 8, "skeptic_note": "لم يُرصد فخ واضح، السيولة حقيقية والتمويل معتدل."}}
+  ]
+}}
+"""
+    res = call_gemini(state, prompt)
+    # في حال فشل Gemini المؤقت في خطوة المراجعة، نمرر الصفقات الأصلية دون تعطيل النظام
+    if not isinstance(res, dict) or not res.get("reviews"):
+        return proposed_signals
+
+    review_map = {
+        str(r.get("base", "")).upper().strip(): r
+        for r in (res.get("reviews") or [])
+        if isinstance(r, dict)
+    }
+
+    approved = []
+    for sig in proposed_signals:
+        base = str(sig.get("base", "")).upper().strip()
+        rev = review_map.get(base)
+        if not rev:
+            approved.append(sig)
+            continue
+
+        verdict = str(rev.get("verdict", "APPROVE")).upper().strip()
+        note = str(rev.get("skeptic_note", "")).strip()
+
+        if verdict == "REJECT":
+            log.info(f"🕵️ [المُشكّك] رفض صفقة {base}: {note}")
+            continue
+
+        try:
+            adj_conf = int(float(rev.get("adjusted_confidence", sig.get("confidence", 8))))
+            sig["confidence"] = min(int(float(sig.get("confidence", 8))), adj_conf)
+        except (TypeError, ValueError):
+            pass
+
+        sig["skeptic_note"] = note
+        approved.append(sig)
+
+    return approved
+
+
 def main():
     start_t = time.time()
     state = load_state()
@@ -3232,8 +3333,10 @@ def main():
             return
 
         signals = select_signals_dual_ai(state, regime, confirmed_candidates)
+        if signals:
+            signals = skeptic_review_signals(state, regime, confirmed_candidates, signals)
         if confirmed_candidates and not signals:
-            log.info("Gemini لم يرجع إشارات للعملات المرشحة في هذه الدورة.")
+            log.info("لم تجتز أي عملة فلتر المحلل الفني والمُشكّك في هذه الدورة.")
 
         valid_signals, cand_map = [], {c["base"]: c for c in confirmed_candidates}
 
@@ -3371,7 +3474,8 @@ def main():
                     f"🐋 <b>المحافظ والتجميع ({exch}):</b> شراء فوري <b>{c['taker_buy_pct']}%</b> | صافي السيولة (CVD): <b>{cvd_sign}{c.get('net_delta_usd', 0):,.0f}$</b> | تجميع مقسّم (TWAP): <b>{c['twap_clusters']} موجات</b> | دعم الأوردر بوك: {ob_note} | تمويل: {f_txt}\n"
                     f"📊 <b>قراءة المؤشرات:</b> {html.escape(str(sig.get('tech_read', '')))}\n"
                     f"🧠 <b>قراءة المحافظ والتجميع:</b> {html.escape(str(sig.get('whale_read', '')))}\n"
-                    f"🎯 <b>الخطة:</b> دخول <code>{entry_low}</code> - <code>{entry_high}</code>\n"
+                    + (f"🕵️ <b>رأي المُشكّك (موافقة):</b> {html.escape(str(sig['skeptic_note']))}\n" if sig.get("skeptic_note") else "")
+                    + f"🎯 <b>الخطة:</b> دخول <code>{entry_low}</code> - <code>{entry_high}</code>\n"
                     f"   • هدف 1 (تأمين): <code>{tp1}</code> (<b>+{((tp1 - entry_high) / entry_high) * 100.0:.1f}%</b>) | هدف 2 (ركوب الموجة 🚀): <code>{tp2}</code> (<b>+{((tp2 - entry_high) / entry_high) * 100.0:.1f}%+</b>)\n"
                     f"   • وقف خسارة: <code>{sl}</code> (<b>{((sl - entry_high) / entry_high) * 100.0:.1f}%</b>)\n"
                     f"🧮 <b>حاسبة الدخول (لرأس مال {cap:,.0f}$):</b> ادخل بمبلغ <b>{pos_usd:,.0f}$</b> (أقصى خسارة عند SL = <b>{risk_usd:,.1f}$</b>)\n"
