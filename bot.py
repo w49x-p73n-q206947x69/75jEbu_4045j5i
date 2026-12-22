@@ -28,7 +28,9 @@ HISTORY_CSV_FILE = os.path.join(BASE_DIR, "signals_history.csv")
 
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "").strip() or "gemini-3.5-flash-lite"
 GEMINI_FALLBACK_MODELS = [
+    "gemini-3.1-flash-lite",
     "gemini-3.8-flash",
+    "gemini-helium",
     "gemini-4-hydrogen",
 ]
 IGNORED_MODELS = {"gemini-2.0-flash", "gemini-1.5-flash", "gemini-1.5-pro", "gemini-2.5-flash"}
@@ -3069,7 +3071,7 @@ def skeptic_review_signals(state, regime, candidates, proposed_signals):
         log.warning("🕵️ [المُشكّك] تعذّرت المراجعة بسبب ضغط مؤقت على Gemini — تمرير الصفقات مع تنبيه صريح.")
         for sig in proposed_signals:
             sig["skeptic_skipped"] = True
-            sig["skeptic_note"] = "تم تخطي مراجعة المُشكّك مؤقتاً بسبب ضغط خوادم Gemini (HTTP 503) — تعامل بحذر إضافي."
+            sig["skeptic_note"] = "تم تخطي مراجعة المُشكّك مؤقتاً بسبب ضغط خوادم Gemini أو تأخر الاستجابة — تعامل بحذر إضافي."
         return proposed_signals
 
     review_map = {
