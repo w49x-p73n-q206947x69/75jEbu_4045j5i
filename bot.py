@@ -28,9 +28,7 @@ HISTORY_CSV_FILE = os.path.join(BASE_DIR, "signals_history.csv")
 
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "").strip() or "gemini-3.5-flash-lite"
 GEMINI_FALLBACK_MODELS = [
-    "gemini-3.1-flash-lite",
     "gemini-3.8-flash",
-    "gemini-helium",
     "gemini-4-hydrogen",
 ]
 IGNORED_MODELS = {"gemini-2.0-flash", "gemini-1.5-flash", "gemini-1.5-pro", "gemini-2.5-flash"}
@@ -169,7 +167,6 @@ SESSION.mount("http://", HTTPAdapter(pool_connections=10, pool_maxsize=10, max_r
 SESSION.headers.update({"User-Agent": "SniperV22ActiveDaily/2.2.11-Hardened"})
 
 GEMINI_CALL_COUNT = 0
-LAST_GEMINI_ERROR = ""
 COINGECKO_CACHE = {}
 COINGECKO_FAILED_RUN_CACHE = set()
 COINGECKO_RATE_LIMITED_UNTIL = 0.0
@@ -2899,10 +2896,8 @@ def send_daily_scorecard_if_due(state):
 
 
 def call_gemini(state, prompt):
-    global GEMINI_CALL_COUNT, LAST_GEMINI_ERROR
-    LAST_GEMINI_ERROR = ""
+    global GEMINI_CALL_COUNT
     if not GEMINI_API_KEY:
-        LAST_GEMINI_ERROR = "مفتاح GEMINI_API_KEY غير موجود"
         log.warning("مفتاح GEMINI_API_KEY غير موجود!")
         return None
     raw_models = [GEMINI_MODEL, "gemini-3.5-flash-lite"] + GEMINI_FALLBACK_MODELS
@@ -2921,7 +2916,7 @@ def call_gemini(state, prompt):
             "responseMimeType": "application/json",
         },
     }
-    for attempt_idx, model in enumerate(models_to_try):
+    for model in models_to_try:
         for use_thinking in (True, False):
             payload = thinking_payload if use_thinking else base_payload
             try:
@@ -2939,24 +2934,21 @@ def call_gemini(state, prompt):
                         if raw_text.lower().startswith("json"):
                             raw_text = raw_text[4:].strip()
                     return json.loads(raw_text)
-                LAST_GEMINI_ERROR = f"HTTP {r.status_code}"
                 log.warning(f"فشل نموذج {model} (HTTP {r.status_code}, thinking={use_thinking})")
                 if r.status_code == 400 and use_thinking:
                     continue
                 if r.status_code in (429, 503):
-                    time.sleep(2.5 + (attempt_idx * 2.0))
+                    time.sleep(1.5)
                 break
             except Exception as e:
-                LAST_GEMINI_ERROR = type(e).__name__
                 log.warning(f"خطأ أثناء استدعاء {model} ({type(e).__name__})")
-                time.sleep(1.5)
+                time.sleep(1.0)
                 break
 
     now_ts = int(time.time())
     if now_ts - int(state.get("last_gemini_alert_ts", 0)) >= 6 * 3600:
         state["last_gemini_alert_ts"] = now_ts
-        err_note = f" ({LAST_GEMINI_ERROR})" if LAST_GEMINI_ERROR else ""
-        send_telegram(f"⚠️ <b>تنبيه نظام:</b> ضغط مؤقت على خوادم Gemini{err_note} في هذه الدورة؛ تم تفعيل فرامل الأمان (عدم دخول صفقات جديدة) لحين استقرار الخوادم.")
+        send_telegram("⚠️ <b>تنبيه نظام:</b> ضغط مؤقت على خوادم Gemini في هذه الدورة؛ تم تفعيل فرامل الأمان (عدم دخول صفقات جديدة) لحين استقرار الخوادم.")
     return None
 
 
@@ -3006,112 +2998,6 @@ def select_signals_dual_ai(state, regime, candidates):
     if not isinstance(res, dict):
         return []
     return res.get("signals") or []
-
-
-def skeptic_review_signals(state, regime, candidates, proposed_signals):
-    """
-    الموظف الثاني: المُشكّك (Devil's Advocate).
-    يستلم الصفقات التي رشحها المحلل الفني ويحاول كشف أي فخ أو ضعف فيها قبل الإرسال.
-    """
-    if not proposed_signals:
-        return []
-
-    cand_map = {c["base"]: c for c in candidates}
-    review_pack = []
-    for sig in proposed_signals:
-        base = str(sig.get("base", "")).upper().strip()
-        if base in cand_map:
-            c = cand_map[base]
-            review_pack.append({
-                "base": base,
-                "proposed_confidence": sig.get("confidence"),
-                "strategy": sig.get("strategy"),
-                "entry_low": sig.get("entry_low"),
-                "entry_high": sig.get("entry_high"),
-                "tp1": sig.get("tp1"),
-                "sl": sig.get("sl"),
-                "price": c["price"],
-                "chg_24h": c["chg_24h"],
-                "vol_usd_m": c["total_vol_m"],
-                "rsi_1h": c["rsi"],
-                "mfi_1h": c["mfi"],
-                "taker_buy_pct": c["taker_buy_pct"],
-                "net_delta_usd": c.get("net_delta_usd", 0),
-                "twap_clusters": c["twap_clusters"],
-                "ob_support_pct": c["ob_support_pct"],
-                "is_spoofed": c.get("is_spoofed", False),
-                "spread_pct": c["spread_pct"],
-                "funding_rate_pct": c.get("funding_rate_pct"),
-                "context_4h": c.get("context_4h", ""),
-            })
-
-    if not review_pack:
-        return proposed_signals
-
-    prompt = f"""
-أنت «المُشكّك / مدير المخاطر النقدي» في فريق Sniper V22.11.
-مهمتك ليست الموافقة، بل **مهاجمة الصفقات المقترحة والبحث عن سبب لرفضها** (فخ صعودي Bull Trap، ضعف سيولة، تشبّع خفي، جدار وهمي في الأوردر بوك، تمويل مرتفع، أو توقيت خطر مع البيتكوين).
-
-حالة السوق الآن:
-- BTC: {regime['btc_price']}$ | 15د: {regime['btc_15m']:+.2f}% | 1س: {regime['btc_1h']:+.2f}% | 24س: {regime['btc_24h']:+.2f}% | 4H صاعد: {regime['btc_4h_bullish']} | الخوف والطمع: {regime['fng_val']}
-
-الصفقات المقترحة من المحلل الفني:
-{json.dumps(review_pack, ensure_ascii=False)}
-
-القواعد:
-1. أعط `REJECT` إذا وجدت خطراً حقيقياً (مثل: طلبات وهمية + ضعف شراء فوري، أو تباين خطير بين 4H والدخول، أو مطاردة قمة واضحة).
-2. أعط `APPROVE` فقط للصفقات التي لم تجد فيها ثغرة قاتلة.
-3. يمكنك خفض `adjusted_confidence` (بين 1 و 10) إذا كانت الصفقة جيدة لكن فيها تحفظ بسيط.
-4. اكتب `skeptic_note` في سطر واحد واضح بالعربية يشرح **لماذا نجت الصفقة** أو **لماذا رُفضت**.
-
-أرجع JSON بهذه البنية الدقيقة فقط:
-{{
-  "reviews": [
-    {{"base": "XRP", "verdict": "APPROVE", "adjusted_confidence": 8, "skeptic_note": "لم يُرصد فخ واضح، السيولة حقيقية والتمويل معتدل."}}
-  ]
-}}
-"""
-    res = call_gemini(state, prompt)
-    # في حال فشل Gemini المؤقت في خطوة المراجعة، نمرر الصفقات الأصلية مع وسم صريح بأنها لم تُراجع والسبب الحقيقي
-    if not isinstance(res, dict) or not res.get("reviews"):
-        err_reason = LAST_GEMINI_ERROR or "ضغط مؤقت أو تأخر الاستجابة"
-        log.warning(f"🕵️ [المُشكّك] تعذّرت المراجعة ({err_reason}) — تمرير الصفقات مع تنبيه صريح.")
-        for sig in proposed_signals:
-            sig["skeptic_skipped"] = True
-            sig["skeptic_note"] = f"تم تخطي مراجعة المُشكّك مؤقتاً بسبب ضغط خوادم Gemini ({err_reason}) — تعامل بحذر إضافي."
-        return proposed_signals
-
-    review_map = {
-        str(r.get("base", "")).upper().strip(): r
-        for r in (res.get("reviews") or [])
-        if isinstance(r, dict)
-    }
-
-    approved = []
-    for sig in proposed_signals:
-        base = str(sig.get("base", "")).upper().strip()
-        rev = review_map.get(base)
-        if not rev:
-            approved.append(sig)
-            continue
-
-        verdict = str(rev.get("verdict", "APPROVE")).upper().strip()
-        note = str(rev.get("skeptic_note", "")).strip()
-
-        if verdict == "REJECT":
-            log.info(f"🕵️ [المُشكّك] رفض صفقة {base}: {note}")
-            continue
-
-        try:
-            adj_conf = int(float(rev.get("adjusted_confidence", sig.get("confidence", 8))))
-            sig["confidence"] = min(int(float(sig.get("confidence", 8))), adj_conf)
-        except (TypeError, ValueError):
-            pass
-
-        sig["skeptic_note"] = note
-        approved.append(sig)
-
-    return approved
 
 
 def main():
@@ -3346,10 +3232,8 @@ def main():
             return
 
         signals = select_signals_dual_ai(state, regime, confirmed_candidates)
-        if signals:
-            signals = skeptic_review_signals(state, regime, confirmed_candidates, signals)
         if confirmed_candidates and not signals:
-            log.info("لم تجتز أي عملة فلتر المحلل الفني والمُشكّك في هذه الدورة.")
+            log.info("Gemini لم يرجع إشارات للعملات المرشحة في هذه الدورة.")
 
         valid_signals, cand_map = [], {c["base"]: c for c in confirmed_candidates}
 
@@ -3487,12 +3371,7 @@ def main():
                     f"🐋 <b>المحافظ والتجميع ({exch}):</b> شراء فوري <b>{c['taker_buy_pct']}%</b> | صافي السيولة (CVD): <b>{cvd_sign}{c.get('net_delta_usd', 0):,.0f}$</b> | تجميع مقسّم (TWAP): <b>{c['twap_clusters']} موجات</b> | دعم الأوردر بوك: {ob_note} | تمويل: {f_txt}\n"
                     f"📊 <b>قراءة المؤشرات:</b> {html.escape(str(sig.get('tech_read', '')))}\n"
                     f"🧠 <b>قراءة المحافظ والتجميع:</b> {html.escape(str(sig.get('whale_read', '')))}\n"
-                    + (
-                        f"⚠️ <b>رأي المُشكّك (تم التخطي):</b> {html.escape(str(sig['skeptic_note']))}\n"
-                        if sig.get("skeptic_skipped")
-                        else (f"🕵️ <b>رأي المُشكّك (موافقة):</b> {html.escape(str(sig['skeptic_note']))}\n" if sig.get("skeptic_note") else "")
-                    )
-                    + f"🎯 <b>الخطة:</b> دخول <code>{entry_low}</code> - <code>{entry_high}</code>\n"
+                    f"🎯 <b>الخطة:</b> دخول <code>{entry_low}</code> - <code>{entry_high}</code>\n"
                     f"   • هدف 1 (تأمين): <code>{tp1}</code> (<b>+{((tp1 - entry_high) / entry_high) * 100.0:.1f}%</b>) | هدف 2 (ركوب الموجة 🚀): <code>{tp2}</code> (<b>+{((tp2 - entry_high) / entry_high) * 100.0:.1f}%+</b>)\n"
                     f"   • وقف خسارة: <code>{sl}</code> (<b>{((sl - entry_high) / entry_high) * 100.0:.1f}%</b>)\n"
                     f"🧮 <b>حاسبة الدخول (لرأس مال {cap:,.0f}$):</b> ادخل بمبلغ <b>{pos_usd:,.0f}$</b> (أقصى خسارة عند SL = <b>{risk_usd:,.1f}$</b>)\n"
