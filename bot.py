@@ -169,6 +169,7 @@ SESSION.mount("http://", HTTPAdapter(pool_connections=10, pool_maxsize=10, max_r
 SESSION.headers.update({"User-Agent": "SniperV22ActiveDaily/2.2.11-Hardened"})
 
 GEMINI_CALL_COUNT = 0
+LAST_GEMINI_ERROR = ""
 COINGECKO_CACHE = {}
 COINGECKO_FAILED_RUN_CACHE = set()
 COINGECKO_RATE_LIMITED_UNTIL = 0.0
@@ -2898,8 +2899,10 @@ def send_daily_scorecard_if_due(state):
 
 
 def call_gemini(state, prompt):
-    global GEMINI_CALL_COUNT
+    global GEMINI_CALL_COUNT, LAST_GEMINI_ERROR
+    LAST_GEMINI_ERROR = ""
     if not GEMINI_API_KEY:
+        LAST_GEMINI_ERROR = "مفتاح GEMINI_API_KEY غير موجود"
         log.warning("مفتاح GEMINI_API_KEY غير موجود!")
         return None
     raw_models = [GEMINI_MODEL, "gemini-3.5-flash-lite"] + GEMINI_FALLBACK_MODELS
@@ -2936,6 +2939,7 @@ def call_gemini(state, prompt):
                         if raw_text.lower().startswith("json"):
                             raw_text = raw_text[4:].strip()
                     return json.loads(raw_text)
+                LAST_GEMINI_ERROR = f"HTTP {r.status_code}"
                 log.warning(f"فشل نموذج {model} (HTTP {r.status_code}, thinking={use_thinking})")
                 if r.status_code == 400 and use_thinking:
                     continue
@@ -2943,6 +2947,7 @@ def call_gemini(state, prompt):
                     time.sleep(2.5 + (attempt_idx * 2.0))
                 break
             except Exception as e:
+                LAST_GEMINI_ERROR = type(e).__name__
                 log.warning(f"خطأ أثناء استدعاء {model} ({type(e).__name__})")
                 time.sleep(1.5)
                 break
@@ -2950,7 +2955,8 @@ def call_gemini(state, prompt):
     now_ts = int(time.time())
     if now_ts - int(state.get("last_gemini_alert_ts", 0)) >= 6 * 3600:
         state["last_gemini_alert_ts"] = now_ts
-        send_telegram("⚠️ <b>تنبيه نظام:</b> ضغط مؤقت على خوادم Gemini في هذه الدورة؛ تم تفعيل فرامل الأمان (عدم دخول صفقات جديدة) لحين استقرار الخوادم.")
+        err_note = f" ({LAST_GEMINI_ERROR})" if LAST_GEMINI_ERROR else ""
+        send_telegram(f"⚠️ <b>تنبيه نظام:</b> ضغط مؤقت على خوادم Gemini{err_note} في هذه الدورة؛ تم تفعيل فرامل الأمان (عدم دخول صفقات جديدة) لحين استقرار الخوادم.")
     return None
 
 
@@ -3066,12 +3072,13 @@ def skeptic_review_signals(state, regime, candidates, proposed_signals):
 }}
 """
     res = call_gemini(state, prompt)
-    # في حال فشل Gemini المؤقت في خطوة المراجعة، نمرر الصفقات الأصلية مع وسم صريح بأنها لم تُراجع
+    # في حال فشل Gemini المؤقت في خطوة المراجعة، نمرر الصفقات الأصلية مع وسم صريح بأنها لم تُراجع والسبب الحقيقي
     if not isinstance(res, dict) or not res.get("reviews"):
-        log.warning("🕵️ [المُشكّك] تعذّرت المراجعة بسبب ضغط مؤقت على Gemini — تمرير الصفقات مع تنبيه صريح.")
+        err_reason = LAST_GEMINI_ERROR or "ضغط مؤقت أو تأخر الاستجابة"
+        log.warning(f"🕵️ [المُشكّك] تعذّرت المراجعة ({err_reason}) — تمرير الصفقات مع تنبيه صريح.")
         for sig in proposed_signals:
             sig["skeptic_skipped"] = True
-            sig["skeptic_note"] = "تم تخطي مراجعة المُشكّك مؤقتاً بسبب ضغط خوادم Gemini أو تأخر الاستجابة — تعامل بحذر إضافي."
+            sig["skeptic_note"] = f"تم تخطي مراجعة المُشكّك مؤقتاً بسبب ضغط خوادم Gemini ({err_reason}) — تعامل بحذر إضافي."
         return proposed_signals
 
     review_map = {
